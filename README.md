@@ -20,7 +20,9 @@ Lead qualification and outreach assistant for real estate agencies. It scores in
 - **Human in the loop.** Nothing is sent automatically. Unofficial WhatsApp automation breaks the platform's terms and can get an agency's number banned.
 - **Consent enforced in the backend.** The API refuses to create a WhatsApp link for a lead whose source is not on the allowed list (`components/lead_sources.py`).
 - **Data retention.** Leads that were never contacted are deleted after a configurable period (90 days by default). This runs when the API starts.
-- **Signed webhooks.** Meta payloads are checked against `X-Hub-Signature-256` when `META_APP_SECRET` is set.
+- **Tenant isolation.** Every data endpoint filters by the signed-in user's agency. Another agency's records return 404.
+- **Signed webhooks.** Meta payloads need a valid `X-Hub-Signature-256`. Without `META_APP_SECRET` the webhook refuses everything.
+- **Restricted link import.** Only HTTPS links from three listing sites are fetched, and every redirect is checked again, to prevent SSRF.
 
 ## Stack
 
@@ -58,6 +60,13 @@ Open http://localhost:3000 and sign in with the admin account from `.env`. API d
 
 You can browse the demo data without an Anthropic key. Launching a campaign and the comment suggestion tool need `ANTHROPIC_API_KEY`.
 
+Run the security checks against a throwaway database:
+
+```bash
+createdb ai_marketing_test
+DATABASE_URL=postgresql://localhost/ai_marketing_test python test_security.py
+```
+
 ## Project structure
 
 ```
@@ -68,15 +77,17 @@ prompts/             prompt templates per business type
 database/            SQLAlchemy models
 frontend/            Next.js dashboard
 seed_demo.py         fictional demo data
+test_security.py     tenant isolation, webhook and SSRF checks
 ```
 
 ## Known limitations
 
-- **Single tenant.** Records have a `client_id`, but read endpoints do not filter by it yet, so it must not be shared between agencies.
+- Webhook leads are always assigned to the first agency.
+- User roles are stored, but the API does not give them different permissions yet. The Streamlit dashboard is admin-only and shows all agencies.
 - Reply analysis and follow-up generation are written but not connected to the flow.
 - The Meta webhook reads the fields in the payload; it does not fetch lead details from the Graph API.
 - Prompts exist for salons and e-commerce, but the API only launches real estate campaigns.
-- No automated test suite.
+- Automated tests cover security rules only (`test_security.py`).
 
 ## Screenshots
 

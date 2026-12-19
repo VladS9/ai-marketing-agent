@@ -161,7 +161,7 @@ class PortfolioAgent:
             campaign_config = {
                 "location": self.location,
                 "use_facebook": False,
-                "property_data": get_property_as_config(prop["id"])
+                "property_data": get_property_as_config(prop["id"], self.client_id)
             }
 
             # Rulează orchestratorul

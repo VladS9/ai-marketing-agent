@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 from datetime import datetime
+from html import escape
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -71,6 +72,33 @@ st.markdown(DARK if st.session_state.theme == "dark" else LIGHT, unsafe_allow_ht
 
 def get_db():
     return SessionLocal()
+
+
+def require_admin():
+    """Dashboard-ul vede datele tuturor agențiilor, deci cere cont de admin."""
+    if st.session_state.get("is_admin"):
+        return
+    from fastapi_app import User, verify_password
+
+    st.markdown("## 🔒 Autentificare admin")
+    with st.form("login"):
+        email = st.text_input("Email")
+        password = st.text_input("Parolă", type="password")
+        if st.form_submit_button("Conectare"):
+            db = get_db()
+            try:
+                user = db.query(User).filter(User.email == email).first()
+                ok = bool(user and user.role == "admin" and verify_password(password, user.password_hash))
+            finally:
+                db.close()
+            if ok:
+                st.session_state.is_admin = True
+                st.rerun()
+            st.error("Email sau parolă greșită")
+    st.stop()
+
+
+require_admin()
 
 
 def get_stats():
@@ -512,8 +540,8 @@ elif page == "🏠 Portofoliu":
                 st.markdown(f"""
 <div style='background:var(--bg2,#16162a);border:1px solid rgba(255,255,255,0.07);border-radius:14px;padding:18px;margin-bottom:16px'>
   <div style='font-size:24px;margin-bottom:10px'>🏠</div>
-  <div style='font-size:14px;font-weight:600;color:#f0f0f8;margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>{prop['title'][:35]}</div>
-  <div style='font-size:11px;color:#9898b8;margin-bottom:12px'>📍 {prop['location']} · {status_color} {prop['status']}</div>
+  <div style='font-size:14px;font-weight:600;color:#f0f0f8;margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>{escape((prop['title'] or '')[:35])}</div>
+  <div style='font-size:11px;color:#9898b8;margin-bottom:12px'>📍 {escape(prop['location'] or '')} · {status_color} {escape(prop['status'] or '')}</div>
   <div style='font-size:20px;font-weight:700;color:#f0f0f8;margin-bottom:12px'>{prop['price']:,} €</div>
   <div style='display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px'>
     <div style='background:rgba(255,255,255,0.04);border-radius:8px;padding:8px;text-align:center'>
@@ -536,7 +564,7 @@ elif page == "🏠 Portofoliu":
                     from agents.orchestrator import MarketingOrchestrator
                     with st.spinner("Rulează..."):
                         cfg = {"location": "timisoara",
-                               "property_data": get_property_as_config(prop["id"])}
+                               "property_data": get_property_as_config(prop["id"], client.id)}
                         o = MarketingOrchestrator(client_id=client.id, business_type="real_estate", campaign_config=cfg)
                         results = o.run(max_leads=5)
                         if results.get("error"):

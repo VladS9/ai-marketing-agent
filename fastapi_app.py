@@ -117,6 +117,13 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     return user
 
 
+def get_client_id(user: User = Depends(get_current_user)) -> int:
+    """Agenția utilizatorului logat. Toate interogările se filtrează după ea."""
+    if user.client_id is None:
+        raise HTTPException(status_code=403, detail="Utilizatorul nu este asociat unei agenții")
+    return user.client_id
+
+
 # ──────────────────────────────────────────────
 # SCHEMAS (Pydantic)
 # ──────────────────────────────────────────────
@@ -249,22 +256,24 @@ def me(user: User = Depends(get_current_user)):
 # STATS
 # ──────────────────────────────────────────────
 @app.get("/api/stats")
-def get_stats(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_stats(client_id: int = Depends(get_client_id), db: Session = Depends(get_db)):
     from sqlalchemy import text
 
-    def scalar(q, **params):
-        return db.execute(text(q), params).scalar() or 0
+    def scalar(q):
+        return db.execute(text(q), {"cid": client_id}).scalar() or 0
 
-    total_leads = scalar("SELECT COUNT(*) FROM leads")
-    hot_leads = scalar("SELECT COUNT(*) FROM leads WHERE status='hot'")
-    warm_leads = scalar("SELECT COUNT(*) FROM leads WHERE status='warm'")
-    contacted = scalar("SELECT COUNT(*) FROM leads WHERE status='contacted'")
-    total_messages = scalar("SELECT COUNT(*) FROM messages")
-    pending = scalar("SELECT COUNT(*) FROM messages WHERE message_type='pending_approval'")
-    sent_wa = scalar("SELECT COUNT(*) FROM messages WHERE message_type='whatsapp'")
-    sent_fb = scalar("SELECT COUNT(*) FROM messages WHERE message_type='facebook_comment'")
-    properties = scalar("SELECT COUNT(*) FROM properties WHERE status='active'")
-    campaigns = scalar("SELECT COUNT(*) FROM campaigns")
+    messages = "SELECT COUNT(*) FROM messages m JOIN leads l ON l.id = m.lead_id WHERE l.client_id = :cid"
+
+    total_leads = scalar("SELECT COUNT(*) FROM leads WHERE client_id = :cid")
+    hot_leads = scalar("SELECT COUNT(*) FROM leads WHERE client_id = :cid AND status='hot'")
+    warm_leads = scalar("SELECT COUNT(*) FROM leads WHERE client_id = :cid AND status='warm'")
+    contacted = scalar("SELECT COUNT(*) FROM leads WHERE client_id = :cid AND status='contacted'")
+    total_messages = scalar(messages)
+    pending = scalar(messages + " AND m.message_type='pending_approval'")
+    sent_wa = scalar(messages + " AND m.message_type='whatsapp'")
+    sent_fb = scalar(messages + " AND m.message_type='facebook_comment'")
+    properties = scalar("SELECT COUNT(*) FROM properties WHERE client_id = :cid AND status='active'")
+    campaigns = scalar("SELECT COUNT(*) FROM campaigns WHERE client_id = :cid")
 
     conversion = round((contacted / total_leads * 100), 1) if total_leads else 0.0
 
@@ -287,16 +296,16 @@ def get_stats(user: User = Depends(get_current_user), db: Session = Depends(get_
 # PROPERTIES
 # ──────────────────────────────────────────────
 @app.get("/api/properties")
-def get_properties(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_properties(client_id: int = Depends(get_client_id), db: Session = Depends(get_db)):
     from sqlalchemy import text
     rows = db.execute(text("""
         SELECT id, title, property_type, rooms, sqm, price, location,
                description, status, leads_found, messages_sent,
                responses_received, interested_leads
         FROM properties
-        WHERE status = 'active'
+        WHERE client_id = :cid AND status = 'active'
         ORDER BY created_at DESC
-    """)).mappings().all()
+    """), {"cid": client_id}).mappings().all()
 
     result = []
     for r in rows:
@@ -350,11 +359,11 @@ class ImportCSVRequest(BaseModel):
 
 
 @app.post("/api/properties")
-def create_property(req: PropertyCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def create_property(req: PropertyCreate, client_id: int = Depends(get_client_id), db: Session = Depends(get_db)):
     from components.property_manager import add_property_manual
 
     prop = add_property_manual(
-        client_id=user.client_id or 1,
+        client_id=client_id,
         title=req.title,
         property_type=req.property_type,
         rooms=req.rooms,
@@ -366,11 +375,42 @@ def create_property(req: PropertyCreate, user: User = Depends(get_current_user),
     return {"success": True, "id": prop.id}
 
 
-@app.post("/api/properties/import-link")
-def import_property_from_link(req: ImportLinkRequest, user: User = Depends(get_current_user)):
-    """Scrape property data from imobiliare.ro, Storia.ro (incl. OLX redirects), or any listing URL."""
+LISTING_SITES = ("imobiliare.ro", "storia.ro", "olx.ro")
+
+
+def _listing_site(url: str) -> str:
+    """Site-ul permis căruia îi aparține URL-ul, sau 400. Previne SSRF."""
+    from urllib.parse import urlsplit
     try:
-        import requests as http
+        parts = urlsplit(url.strip())
+        host, port = (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        host, port, parts = "", None, None
+    if parts and parts.scheme == "https" and port in (None, 443) and not parts.username:
+        for site in LISTING_SITES:
+            if host == site or host.endswith("." + site):
+                return site
+    raise HTTPException(status_code=400, detail="Sunt acceptate doar link-uri https de pe imobiliare.ro, storia.ro sau olx.ro")
+
+
+def _fetch_listing(url: str, headers: dict):
+    """Descarcă anunțul; verifică fiecare redirect (OLX trimite spre Storia)."""
+    import requests as http
+    from urllib.parse import urljoin
+    for _ in range(5):
+        site = _listing_site(url)
+        response = http.get(url.strip(), headers=headers, timeout=15, allow_redirects=False)
+        if not response.is_redirect:
+            response.raise_for_status()
+            return site, response.text
+        url = urljoin(url, response.headers["location"])
+    raise HTTPException(status_code=400, detail="Prea multe redirecționări")
+
+
+@app.post("/api/properties/import-link")
+def import_property_from_link(req: ImportLinkRequest, client_id: int = Depends(get_client_id)):
+    """Citește datele unui anunț de pe imobiliare.ro, storia.ro sau olx.ro."""
+    try:
         from bs4 import BeautifulSoup
     except ImportError as e:
         raise HTTPException(status_code=500, detail=f"Dependență lipsă: {e}. Rulează: pip install requests beautifulsoup4")
@@ -381,12 +421,13 @@ def import_property_from_link(req: ImportLinkRequest, user: User = Depends(get_c
         headers = {
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
         }
-        response = http.get(req.url, headers=headers, timeout=15)
-        response.raise_for_status()
-        html = response.text
+        site, html = _fetch_listing(req.url, headers)
         soup = BeautifulSoup(html, "html.parser")
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Nu am putut accesa URL-ul: {str(e)}")
+        print(f"[IMPORT] Eroare link: {e}")
+        raise HTTPException(status_code=400, detail="Nu am putut accesa anunțul")
 
     result = {
         "title": "", "price": 0, "location": "", "rooms": 0,
@@ -425,7 +466,7 @@ def import_property_from_link(req: ImportLinkRequest, user: User = Depends(get_c
                     result["sqm"] = int(m.group(1))
 
     # ── STORIA.RO (also handles OLX links that redirect here) ────────────────
-    if "storia.ro" in req.url or "olx.ro" in req.url:
+    if site in ("storia.ro", "olx.ro"):
         # Title: dedicated data-cy element; fall back to og:title stripped of " - ID • site" suffix
         result["title"] = first_text("[data-cy='adPageAdTitle']", "h1")
         if not result["title"]:
@@ -453,7 +494,7 @@ def import_property_from_link(req: ImportLinkRequest, user: User = Depends(get_c
         scan_for_rooms_sqm(soup.find_all(["span", "li", "div", "p"]))
 
     # ── IMOBILIARE.RO ──────────────────────────────────────────────────────────
-    elif "imobiliare.ro" in req.url:
+    else:
         # h1 is often an injected ad/carousel — og:title is the canonical listing title
         result["title"] = og("og:title") or first_text("h1.titlu-anunt")
 
@@ -492,11 +533,6 @@ def import_property_from_link(req: ImportLinkRequest, user: User = Depends(get_c
                 m = re.search(r"(\d+)\s*m[²p2]", text, re.I)
                 if m:
                     result["sqm"] = int(m.group(1))
-
-    # ── GENERIC ────────────────────────────────────────────────────────────────
-    else:
-        result["title"] = og("og:title") or first_text("h1")
-        result["description"] = og("og:description")[:500]
 
     # ── UNIVERSAL OG + REGEX FALLBACKS (fill any still-empty fields) ───────────
 
@@ -544,7 +580,7 @@ def import_property_from_link(req: ImportLinkRequest, user: User = Depends(get_c
 
 
 @app.post("/api/properties/import-csv")
-def import_properties_from_csv(req: ImportCSVRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def import_properties_from_csv(req: ImportCSVRequest, client_id: int = Depends(get_client_id), db: Session = Depends(get_db)):
     """Bulk-insert properties from a parsed CSV payload."""
     try:
         from components.property_manager import add_property_manual
@@ -556,7 +592,7 @@ def import_properties_from_csv(req: ImportCSVRequest, user: User = Depends(get_c
     for item in req.properties:
         try:
             add_property_manual(
-                client_id=user.client_id or 1,
+                client_id=client_id,
                 title=item.title,
                 property_type=item.property_type,
                 rooms=item.rooms,
@@ -578,7 +614,7 @@ def import_properties_from_csv(req: ImportCSVRequest, user: User = Depends(get_c
 @app.get("/api/leads")
 def get_leads(
     status_filter: Optional[str] = None,
-    user: User = Depends(get_current_user),
+    client_id: int = Depends(get_client_id),
     db: Session = Depends(get_db),
 ):
     from sqlalchemy import text
@@ -586,10 +622,11 @@ def get_leads(
         SELECT id, name, phone, source, source_url, what_they_want,
                budget, location, score, status, lead_type, created_at
         FROM leads
+        WHERE client_id = :cid
     """
-    params = {}
+    params = {"cid": client_id}
     if status_filter and status_filter != "all":
-        q += " WHERE status = :st"
+        q += " AND status = :st"
         params["st"] = status_filter
     q += " ORDER BY created_at DESC LIMIT 100"
 
@@ -645,7 +682,7 @@ def _insert_lead(db, client_id: int, source: str, item) -> int:
 
 
 @app.post("/api/leads")
-def create_lead(req: LeadCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def create_lead(req: LeadCreate, client_id: int = Depends(get_client_id), db: Session = Depends(get_db)):
     """Adaugă un lead manual. Necesită confirmarea temeiului legal de contact."""
     from components.lead_sources import is_contactable_source
 
@@ -657,13 +694,13 @@ def create_lead(req: LeadCreate, user: User = Depends(get_current_user), db: Ses
     if not is_contactable_source(req.source):
         raise HTTPException(status_code=400, detail=f"Sursă nevalidă: {req.source}")
 
-    lead_id = _insert_lead(db, user.client_id or 1, req.source, req)
+    lead_id = _insert_lead(db, client_id, req.source, req)
     db.commit()
     return {"success": True, "id": lead_id}
 
 
 @app.post("/api/leads/import-csv")
-def import_leads_csv(req: ImportLeadsCSVRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def import_leads_csv(req: ImportLeadsCSVRequest, client_id: int = Depends(get_client_id), db: Session = Depends(get_db)):
     """Import listă de lead-uri a agenției (CSV parsat în frontend)."""
     if not req.legal_basis_confirmed:
         raise HTTPException(
@@ -678,7 +715,7 @@ def import_leads_csv(req: ImportLeadsCSVRequest, user: User = Depends(get_curren
             errors.append({"name": item.name, "error": "Lead gol (fără telefon și fără cerință)"})
             continue
         try:
-            _insert_lead(db, user.client_id or 1, "csv_import", item)
+            _insert_lead(db, client_id, "csv_import", item)
             imported += 1
         except Exception as e:
             errors.append({"name": item.name, "error": str(e)})
@@ -714,7 +751,7 @@ async def meta_leads_webhook(request: Request, db: Session = Depends(get_db)):
     Primește lead-uri din formulare Meta Lead Ads (consimțământ explicit —
     persoana a completat voluntar formularul).
 
-    Validează X-Hub-Signature-256 când META_APP_SECRET e setat.
+    Cere X-Hub-Signature-256 validă; fără META_APP_SECRET refuză tot.
     Pentru producție mai rămâne: fetch detalii lead prin Graph API cu
     page access token (payload-ul real trimite doar leadgen_id).
     """
@@ -725,13 +762,14 @@ async def meta_leads_webhook(request: Request, db: Session = Depends(get_db)):
 
     raw_body = await request.body()
 
-    if META_APP_SECRET:
-        signature = request.headers.get("X-Hub-Signature-256", "")
-        expected = "sha256=" + hmac.new(
-            META_APP_SECRET.encode(), raw_body, hashlib.sha256
-        ).hexdigest()
-        if not hmac.compare_digest(signature, expected):
-            raise HTTPException(status_code=403, detail="Semnătură webhook invalidă")
+    if not META_APP_SECRET:
+        raise HTTPException(status_code=403, detail="Webhook neconfigurat (META_APP_SECRET lipsește)")
+    signature = request.headers.get("X-Hub-Signature-256", "")
+    expected = "sha256=" + hmac.new(
+        META_APP_SECRET.encode(), raw_body, hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(signature.encode(), expected.encode()):
+        raise HTTPException(status_code=403, detail="Semnătură webhook invalidă")
 
     try:
         payload = json.loads(raw_body)
@@ -772,7 +810,7 @@ class FBCommentRequest(BaseModel):
 
 
 @app.post("/api/tools/fb-comment")
-def suggest_fb_comment(req: FBCommentRequest, user: User = Depends(get_current_user)):
+def suggest_fb_comment(req: FBCommentRequest, client_id: int = Depends(get_client_id)):
     """
     Unealtă manuală: agentul lipește textul unei postări văzute de el
     (navigare normală, nu scraping) și primește un comentariu sugerat,
@@ -787,7 +825,7 @@ def suggest_fb_comment(req: FBCommentRequest, user: User = Depends(get_current_u
     if not req.post_text.strip():
         raise HTTPException(status_code=400, detail="Textul postării e gol")
 
-    property_data = get_property_as_config(req.property_id)
+    property_data = get_property_as_config(req.property_id, client_id)
     if not property_data:
         raise HTTPException(status_code=404, detail="Proprietate negăsită")
 
@@ -799,7 +837,7 @@ def suggest_fb_comment(req: FBCommentRequest, user: User = Depends(get_current_u
 # MESSAGES (Aprobare)
 # ──────────────────────────────────────────────
 @app.get("/api/messages/pending")
-def get_pending_messages(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_pending_messages(client_id: int = Depends(get_client_id), db: Session = Depends(get_db)):
     from sqlalchemy import text
     rows = db.execute(text("""
         SELECT m.id AS message_id, m.message_text, m.message_type, m.sent_at,
@@ -807,9 +845,9 @@ def get_pending_messages(user: User = Depends(get_current_user), db: Session = D
                l.location, l.score, l.status, l.source
         FROM messages m
         JOIN leads l ON l.id = m.lead_id
-        WHERE m.message_type = 'pending_approval'
+        WHERE l.client_id = :cid AND m.message_type = 'pending_approval'
         ORDER BY l.score DESC, m.sent_at DESC
-    """)).mappings().all()
+    """), {"cid": client_id}).mappings().all()
 
     whatsapp, facebook = [], []
     for r in rows:
@@ -822,22 +860,35 @@ def get_pending_messages(user: User = Depends(get_current_user), db: Session = D
 
 
 @app.get("/api/messages/sent")
-def get_sent_messages(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_sent_messages(client_id: int = Depends(get_client_id), db: Session = Depends(get_db)):
     from sqlalchemy import text
     rows = db.execute(text("""
         SELECT m.id AS message_id, m.message_text, m.message_type, m.sent_at,
                l.id AS lead_id, l.name, l.phone, l.location, l.score
         FROM messages m
         JOIN leads l ON l.id = m.lead_id
-        WHERE m.message_type IN ('whatsapp', 'facebook_comment')
+        WHERE l.client_id = :cid AND m.message_type IN ('whatsapp', 'facebook_comment')
         ORDER BY m.sent_at DESC
         LIMIT 50
-    """)).mappings().all()
+    """), {"cid": client_id}).mappings().all()
     return [dict(r) for r in rows]
 
 
+def _get_own_message(db, message_id: int, client_id: int):
+    """Mesajul, doar dacă aparține agenției. 404 altfel, ca să nu dezvăluie că există."""
+    from sqlalchemy import text
+    row = db.execute(text("""
+        SELECT m.id, l.id AS lead_id, l.phone, l.source
+        FROM messages m JOIN leads l ON l.id = m.lead_id
+        WHERE m.id = :mid AND l.client_id = :cid
+    """), {"mid": message_id, "cid": client_id}).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Mesaj negăsit")
+    return row
+
+
 @app.post("/api/messages/{message_id}/wa-link")
-def get_wa_link(message_id: int, edit: MessageEdit, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_wa_link(message_id: int, edit: MessageEdit, client_id: int = Depends(get_client_id), db: Session = Depends(get_db)):
     """
     Salvează textul aprobat/editat și returnează link wa.me cu mesajul
     precompletat. Trimiterea o face agentul manual din WhatsApp-ul lui —
@@ -847,13 +898,8 @@ def get_wa_link(message_id: int, edit: MessageEdit, user: User = Depends(get_cur
     from components.whatsapp_sender import build_wa_link
     from components.lead_sources import is_contactable_source
 
-    row = db.execute(text("""
-        SELECT m.id, l.id AS lead_id, l.phone, l.source
-        FROM messages m JOIN leads l ON l.id = m.lead_id
-        WHERE m.id = :mid
-    """), {"mid": message_id}).mappings().first()
-
-    if not row or not row["phone"]:
+    row = _get_own_message(db, message_id, client_id)
+    if not row["phone"]:
         raise HTTPException(status_code=400, detail="Lead fără telefon")
 
     if not is_contactable_source(row["source"]):
@@ -875,12 +921,10 @@ def get_wa_link(message_id: int, edit: MessageEdit, user: User = Depends(get_cur
 
 
 @app.post("/api/messages/{message_id}/mark-sent")
-def mark_whatsapp_sent(message_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def mark_whatsapp_sent(message_id: int, client_id: int = Depends(get_client_id), db: Session = Depends(get_db)):
     """Marchează mesajul ca trimis, DUPĂ ce agentul confirmă trimiterea manuală."""
     from sqlalchemy import text
-    row = db.execute(text("SELECT lead_id FROM messages WHERE id=:mid"), {"mid": message_id}).mappings().first()
-    if not row:
-        raise HTTPException(status_code=404, detail="Mesaj negăsit")
+    row = _get_own_message(db, message_id, client_id)
     db.execute(text("""
         UPDATE messages SET message_type='whatsapp', delivered=true WHERE id=:mid
     """), {"mid": message_id})
@@ -890,12 +934,10 @@ def mark_whatsapp_sent(message_id: int, user: User = Depends(get_current_user), 
 
 
 @app.post("/api/messages/{message_id}/mark-posted")
-def mark_fb_posted(message_id: int, edit: MessageEdit, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def mark_fb_posted(message_id: int, edit: MessageEdit, client_id: int = Depends(get_client_id), db: Session = Depends(get_db)):
     """Marchează comentariul Facebook ca postat manual."""
     from sqlalchemy import text
-    row = db.execute(text("SELECT lead_id FROM messages WHERE id=:mid"), {"mid": message_id}).mappings().first()
-    if not row:
-        raise HTTPException(status_code=404, detail="Mesaj negăsit")
+    row = _get_own_message(db, message_id, client_id)
     db.execute(text("""
         UPDATE messages SET message_type='facebook_comment', message_text=:txt, delivered=true WHERE id=:mid
     """), {"txt": edit.message_text, "mid": message_id})
@@ -905,8 +947,9 @@ def mark_fb_posted(message_id: int, edit: MessageEdit, user: User = Depends(get_
 
 
 @app.delete("/api/messages/{message_id}")
-def delete_message(message_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def delete_message(message_id: int, client_id: int = Depends(get_client_id), db: Session = Depends(get_db)):
     from sqlalchemy import text
+    _get_own_message(db, message_id, client_id)
     db.execute(text("DELETE FROM messages WHERE id=:mid"), {"mid": message_id})
     db.commit()
     return {"success": True}
@@ -916,7 +959,7 @@ def delete_message(message_id: int, user: User = Depends(get_current_user), db: 
 # CAMPAIGNS
 # ──────────────────────────────────────────────
 @app.get("/api/campaigns")
-def get_campaigns(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_campaigns(client_id: int = Depends(get_client_id), db: Session = Depends(get_db)):
     from sqlalchemy import text
     rows = db.execute(text("""
         SELECT c.id, c.status, c.campaign_type, c.leads_found, c.messages_sent,
@@ -924,8 +967,9 @@ def get_campaigns(user: User = Depends(get_current_user), db: Session = Depends(
                p.title AS property_title, p.location AS property_location
         FROM campaigns c
         LEFT JOIN properties p ON p.id = c.property_id
+        WHERE c.client_id = :cid
         ORDER BY c.started_at DESC
-    """)).mappings().all()
+    """), {"cid": client_id}).mappings().all()
     return [dict(r) for r in rows]
 
 
@@ -935,7 +979,7 @@ class CampaignLaunch(BaseModel):
 
 
 @app.post("/api/campaigns/launch")
-def launch_campaign(req: CampaignLaunch, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def launch_campaign(req: CampaignLaunch, client_id: int = Depends(get_client_id), db: Session = Depends(get_db)):
     """Lansează o campanie pentru o proprietate (apelează orchestrator existent)."""
     try:
         from agents.orchestrator import MarketingOrchestrator
@@ -943,11 +987,12 @@ def launch_campaign(req: CampaignLaunch, user: User = Depends(get_current_user),
     except ImportError:
         raise HTTPException(status_code=500, detail="Module Python negăsite (rulează API din folderul proiectului)")
 
-    config = {
-        "location": "timisoara",
-        "property_data": get_property_as_config(req.property_id),
-    }
-    o = MarketingOrchestrator(client_id=user.client_id or 1, business_type="real_estate", campaign_config=config)
+    property_data = get_property_as_config(req.property_id, client_id)
+    if not property_data:
+        raise HTTPException(status_code=404, detail="Proprietate negăsită")
+
+    config = {"location": "timisoara", "property_data": property_data}
+    o = MarketingOrchestrator(client_id=client_id, business_type="real_estate", campaign_config=config)
     results = o.run(max_leads=req.max_leads)
 
     return {
@@ -963,14 +1008,15 @@ def launch_campaign(req: CampaignLaunch, user: User = Depends(get_current_user),
 # NOTIFICATIONS
 # ──────────────────────────────────────────────
 @app.get("/api/notifications")
-def get_notifications(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_notifications(client_id: int = Depends(get_client_id), db: Session = Depends(get_db)):
     from sqlalchemy import text
     rows = db.execute(text("""
         SELECT id, type, title, message, read, created_at
         FROM notifications
+        WHERE client_id = :cid
         ORDER BY created_at DESC
         LIMIT 50
-    """)).mappings().all()
+    """), {"cid": client_id}).mappings().all()
     return [dict(r) for r in rows]
 
 

@@ -301,7 +301,7 @@ def auto_import_from_imobiliare(client_id: int, location: str = "timisoara") -> 
     return imported
 
 
-def get_property_as_config(property_id: int) -> dict:
+def get_property_as_config(property_id: int, client_id: int) -> dict:
     """
     Returnează o proprietate în formatul campaign_config
     pentru a fi folosit de Orchestrator.
@@ -309,7 +309,8 @@ def get_property_as_config(property_id: int) -> dict:
     db = get_db()
     try:
         prop = db.query(Property).filter(
-            Property.id == property_id
+            Property.id == property_id,
+            Property.client_id == client_id
         ).first()
 
         if not prop:
