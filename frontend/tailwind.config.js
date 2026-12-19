@@ -1,0 +1,61 @@
+/** @type {import('tailwindcss').Config} */
+module.exports = {
+  darkMode: "class",
+  content: [
+    "./app/**/*.{js,jsx}",
+    "./components/**/*.{js,jsx}",
+  ],
+  theme: {
+    extend: {
+      colors: {
+        "primary-container": "#2563eb",
+        "primary": "#b4c5ff",
+        "surface": "#12121d",
+        "surface-dim": "#12121d",
+        "surface-container-lowest": "#0d0d17",
+        "surface-container-low": "#1b1b25",
+        "surface-container": "#1f1f29",
+        "surface-container-high": "#292934",
+        "surface-container-highest": "#34343f",
+        "surface-variant": "#34343f",
+        "background": "#12121d",
+        "on-surface": "#e4e1f0",
+        "on-surface-variant": "#c3c6d7",
+        "on-background": "#e4e1f0",
+        "outline": "#8d90a0",
+        "outline-variant": "#434655",
+        "error": "#ffb4ab",
+        "tertiary": "#ffb596",
+        "tertiary-container": "#bc4800",
+        // Light mode
+        "l-background": "#f7f8fc",
+        "l-surface": "#ffffff",
+        "l-surface-container": "#ffffff",
+        "l-on-surface": "#111128",
+        "l-on-surface-variant": "#555578",
+        "l-outline": "#e2e8f0",
+      },
+      borderRadius: {
+        DEFAULT: "0.25rem",
+        lg: "0.5rem",
+        xl: "0.75rem",
+        "2xl": "1rem",
+        full: "9999px",
+      },
+      fontFamily: {
+        sans: ["Hanken Grotesk", "system-ui", "sans-serif"],
+      },
+      fontSize: {
+        "display-lg": ["48px", { lineHeight: "56px", letterSpacing: "-0.02em", fontWeight: "700" }],
+        "headline-lg": ["32px", { lineHeight: "40px", letterSpacing: "-0.01em", fontWeight: "600" }],
+        "headline-md": ["24px", { lineHeight: "32px", fontWeight: "600" }],
+        "headline-sm": ["20px", { lineHeight: "28px", fontWeight: "600" }],
+        "body-lg": ["18px", { lineHeight: "28px", fontWeight: "400" }],
+        "body-md": ["16px", { lineHeight: "24px", fontWeight: "400" }],
+        "body-sm": ["14px", { lineHeight: "20px", fontWeight: "400" }],
+        "label-md": ["12px", { lineHeight: "16px", letterSpacing: "0.05em", fontWeight: "600" }],
+      },
+    },
+  },
+  plugins: [],
+};

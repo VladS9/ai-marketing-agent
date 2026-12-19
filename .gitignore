@@ -1,0 +1,20 @@
+# Secrete
+.env
+.env.*
+!.env.example
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Node
+node_modules/
+.next/
+/package-lock.json
+
+# Local
+.DS_Store
+.claude/
+*.log

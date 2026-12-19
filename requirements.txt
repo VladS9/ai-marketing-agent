@@ -1,0 +1,16 @@
+anthropic==0.105.2
+fastapi==0.136.3
+uvicorn==0.48.0
+SQLAlchemy==2.0.50
+psycopg2-binary==2.9.12
+python-dotenv==1.2.2
+python-jose==3.5.0
+passlib==1.7.4
+bcrypt==4.0.1
+requests==2.34.2
+beautifulsoup4==4.14.3
+
+# Dashboard Streamlit (dashboard.py)
+streamlit==1.58.0
+pandas==3.0.3
+plotly==6.8.0
